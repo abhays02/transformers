@@ -35,6 +35,7 @@ from transformers.core_model_loading import (
     MergeModulelist,
     PermuteForRope,
     PrefixChange,
+    Transpose,
     VisionFuseAndPermuteForRope,
     VisionUnfuseAndPermuteForRope,
     WeightConverter,
@@ -1247,6 +1248,54 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
 
         model_state = model_fused.state_dict()
         torch.testing.assert_close(model_state["layers.0.self_attn.qkv_proj.weight"], qkv_weight)
+
+    def test_transpose_check_dims_warns_on_ambiguous_square_shape(self):
+        """Regression test for #47031.
+
+        `Transpose(check_dims=True)` decides whether to transpose solely by comparing the source tensor's
+        shape to the model's expected shape. When the two transposed dims have equal size (e.g. qwen3_vl_moe's
+        `down_proj` when `moe_intermediate_size == hidden_size`), a transposed and a non-transposed tensor have
+        the identical shape, so the shape comparison can't tell them apart and silently assumes no transpose is
+        needed. It must warn in that case instead of silently guessing.
+        """
+        model = DummyModelWithNorm(PreTrainedConfig())
+        full_layer_name = "model.layers.0.experts.down_proj.weight"
+        expected_shape = model.get_parameter(full_layer_name).shape
+        # down_proj is (2, 2, 2): dims 1 and 2 (the ones Transpose swaps) have equal size, hence ambiguous.
+        self.assertEqual(expected_shape[1], expected_shape[2])
+
+        tensor = torch.arange(8, dtype=torch.float32).reshape(expected_shape)
+        op = Transpose(1, 2, check_dims=True)
+        with self.assertLogs("transformers.core_model_loading", level="WARNING"):
+            op.convert(
+                {full_layer_name: tensor},
+                source_patterns=[full_layer_name],
+                target_patterns=[full_layer_name],
+                model=model,
+                full_layer_name=full_layer_name,
+            )
+
+    def test_transpose_check_dims_no_warning_on_unambiguous_shape(self):
+        """Sanity check: the common, non-square case must not warn and must keep transposing correctly."""
+        model = DummyModelWithNorm(PreTrainedConfig())
+        full_layer_name = "model.layers.0.experts.gate_up_proj.weight"
+        expected_shape = model.get_parameter(full_layer_name).shape
+        # gate_up_proj is (2, 4, 2): dims 1 and 2 differ in size, hence unambiguous.
+        self.assertNotEqual(expected_shape[1], expected_shape[2])
+
+        legacy_tensor = torch.arange(16, dtype=torch.float32).reshape(
+            expected_shape[0], expected_shape[2], expected_shape[1]
+        )
+        op = Transpose(1, 2, check_dims=True)
+        with self.assertNoLogs("transformers.core_model_loading", level="WARNING"):
+            result = op.convert(
+                {full_layer_name: legacy_tensor},
+                source_patterns=[full_layer_name],
+                target_patterns=[full_layer_name],
+                model=model,
+                full_layer_name=full_layer_name,
+            )
+        torch.testing.assert_close(result[full_layer_name], torch.transpose(legacy_tensor, 1, 2).contiguous())
 
 
 class TestConversionMapping(unittest.TestCase):

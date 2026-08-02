@@ -321,6 +321,16 @@ class Transpose(ConversionOps):
             expected_shape = kwargs["model"].get_parameter(kwargs["full_layer_name"]).shape
             # The shapes are the same: do NOT transpose
             if tensor.shape == expected_shape:
+                if tensor.shape[self.dim0] == tensor.shape[self.dim1]:
+                    # dim0 and dim1 have equal size, so a transposed and a non-transposed tensor have the
+                    # same shape: we cannot tell them apart from shape alone and may be silently loading
+                    # wrongly-oriented weights.
+                    logger.warning(
+                        f"Cannot verify whether {kwargs['full_layer_name']} needs transposing: dims "
+                        f"{self.dim0} and {self.dim1} both have size {tensor.shape[self.dim0]}, so shape "
+                        "comparison is ambiguous. Assuming no transpose is needed; if the checkpoint uses a "
+                        "different weight layout, the loaded weights may be silently wrong."
+                    )
                 return {target_pattern: tensor}
             else:
                 return {target_pattern: torch.transpose(tensor, dim0=self.dim0, dim1=self.dim1).contiguous()}
